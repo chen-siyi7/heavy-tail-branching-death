@@ -1,31 +1,13 @@
-# Validation record
+# Validation for the second revision
 
-The packaged workflow was tested on 8 September 2026 with R 4.4.1 on macOS. The full run completed successfully in approximately 4.5 seconds on the test machine. Runtime will vary with the machine and R installation.
+The reference run used R 4.4.1 on macOS with master seed `20260902` and the Mersenne-Twister, Inversion, and Rejection generators. A fresh run reproduced 22 CSV and LaTeX outputs byte for byte. The drawing streams of all five plots matched. All 44 manuscript table rows and eight supplementary cutoff rows agreed with the reproduced outputs.
 
-## Source identity
+## Survival trajectories
 
-The supplied `simulation_audit.R` is byte-for-byte identical to the script used for the revised manuscript. Its SHA256 checksum is:
+The simulation follows the embedded birth-death chain. Critical and subcritical paths run to extinction. For positive-death supercritical draws, it stops at zero or an individual cutoff whose residual extinction probability is at most `5e-6` with 20,000 replicates. Exact finite-interval exits accelerate large excursions. The validation script checks the exit kernel against an independent linear system and compares individual-event and accelerated simulations.
 
-```text
-7e77c6d2ac6e29c41718d2fa00600a2f01a05dc05fd1752ad13361614e68affd
-```
+For the eight positive-death settings, the paper bounds the chance of at least one false survival label in a batch by 4.22%. The largest sampled cutoff was 3,946,762 and the largest absolute standardized survival discrepancy rounded to 2.42.
 
-The new runner does not change the simulation code. It sets the reference random-number generator kinds, runs the original script in a separate output directory, checks output counts, and records the R session and checksums. The master seed remains 20260902.
+## Finite-time counts
 
-## Full reproduction check
-
-The runner was invoked by absolute path from outside the repository, with a fresh temporary output directory. It produced six figure PDFs, 15 numerical CSV files, eight LaTeX table fragments, and the audit report. All 15 numerical CSV files and all eight LaTeX table fragments matched the existing manuscript audit outputs byte for byte. PDF byte identity was not used as a test because the export includes creation metadata.
-
-The recorded maximum absolute standardized discrepancies were 2.826 for eventual survival, 2.622 for embedded-walk threshold hitting, and 2.249 for bounded-support means. The maximum threshold approximation error was 3.018e-5. These are Monte Carlo diagnostics on the stated grid, not proofs or guarantees for other parameter settings.
-
-The finite-count tail check had a maximum relative discrepancy of 0.04218 at a count of 10,000. This compares a finite-count result with an asymptotic limit. The leading small-death approximation had relative error 0.9927 at death rate 0.5, documenting its limited range of accuracy.
-
-## Entry-point checks
-
-Both R files parsed successfully. The help option worked. Unsupported arguments, including `--publish`, were rejected by the runner. A second invocation targeting the existing output directory stopped without overwriting it. The run wrote session information, generator settings, elapsed time, and output checksums.
-
-The citation file parsed as YAML and includes the core citation fields. No repository URL, publication DOI, release DOI, or license was fabricated. Generated outputs, reviewer correspondence, manuscript drafts, and legacy simulation files are excluded from the distributable archive.
-
-## Scope
-
-This record covers the supplied code and fixed manuscript settings on the tested R installation. It does not establish cross-platform byte identity, validate arbitrary parameter changes, or certify journal acceptance. The figure-font embedding limitation described in the README remains unchanged. No manuscript files were modified or published during this packaging step.
+The finite-time validation checks the zero-inflated geometric sampler against analytic probabilities, including pure-birth, pure-death, static, zero-time, and near-critical cases. It also checks the precision and range limits documented in the supplement.

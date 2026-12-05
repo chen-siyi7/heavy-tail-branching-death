@@ -1,5 +1,3 @@
-# Complete simulation audit for the cell-death branching-process manuscript.
-
 options(stringsAsFactors = FALSE, scipen = 6)
 
 lambda <- 1
@@ -7,13 +5,10 @@ mu <- 0.3
 t_star <- lambda / (1 - mu)
 master_seed <- 20260902L
 audit_dir <- "simulation_audit_output"
+RNGkind("Mersenne-Twister", "Inversion", "Rejection")
 publish <- "--publish" %in% commandArgs(trailingOnly = TRUE)
 dir.create(audit_dir, showWarnings = FALSE, recursive = TRUE)
 
-# Nature-style graphical system: Helvetica, white backgrounds, black axes,
-# no background gridlines, and a high-contrast subset of the NPG palette. Line
-# types and point shapes duplicate the colour encoding for accessibility. Text,
-# lines, and markers are sized for the final manuscript rather than screen zoom.
 nature_colors <- c(
   vermillion = "#E64B35",
   cyan = "#4DBBD5",
@@ -34,10 +29,13 @@ nature_lty <- c(1, 5, 2, 3)
 nature_pch <- c(21, 22, 24, 23)
 
 nature_pdf <- function(filename, width, height) {
-  pdf(
-    filename, width = width, height = height, family = "Helvetica",
-    pointsize = 10.5, useDingbats = FALSE, bg = "white"
-  )
+  if (Sys.info()[["sysname"]] == "Darwin") {
+    quartz(type = "pdf", file = filename, width = width, height = height,
+           family = "Helvetica", pointsize = 10.5, bg = "white")
+  } else {
+    cairo_pdf(filename, width = width, height = height, family = "sans",
+              pointsize = 10.5, bg = "white")
+  }
 }
 
 nature_par <- function(mar = c(3.5, 3.9, 0.6, 0.45), ...) {
@@ -62,9 +60,24 @@ analytic_exponential_mean <- function(t, death) {
          Inf)
 }
 
-# Stable zero-inflated-geometric parameters for a linear birth-death
-# process started from one cell.  Conditional on being nonzero,
-# N(t) = 1 + Geometric(success = 1 - beta).
+log_one_minus_exp <- function(log_p) {
+  stopifnot(all(log_p <= 0))
+  result <- numeric(length(log_p))
+  near_one <- log_p > -log(2)
+  result[near_one] <- log(-expm1(log_p[near_one]))
+  result[!near_one] <- log1p(-exp(log_p[!near_one]))
+  result
+}
+
+log_one_plus_product <- function(x, y) {
+  log_product <- log(x) + log(y)
+  result <- numeric(length(log_product))
+  large <- log_product > 0
+  result[large] <- log_product[large] + log1p(exp(-log_product[large]))
+  result[!large] <- log1p(exp(log_product[!large]))
+  result
+}
+
 transition_parameters <- function(birth, death, t) {
   birth <- as.numeric(birth)
   if (length(death) == 1L) {
@@ -73,63 +86,84 @@ transition_parameters <- function(birth, death, t) {
     death <- as.numeric(death)
   }
   stopifnot(length(birth) == length(death),
-            length(t) == 1L, t >= 0,
+            length(t) == 1L, is.finite(t), t >= 0,
+            all(is.finite(birth)), all(is.finite(death)),
             all(birth >= 0), all(death >= 0))
 
-  rate_difference <- birth - death
-  scale <- pmax(1, birth, death)
-  critical <- abs(rate_difference) <= 1e-10 * scale
-  supercritical <- !critical & rate_difference > 0
-  subcritical <- !critical & rate_difference < 0
-  p_zero <- numeric(length(birth))
-  beta <- numeric(length(birth))
+  difference <- birth - death
+  critical <- difference == 0
+  supercritical <- difference > 0
+  subcritical <- difference < 0
+  log_nonzero <- log_success <- numeric(length(birth))
 
   if (any(supercritical)) {
     idx <- which(supercritical)
-    z <- exp(-rate_difference[idx] * t)
-    denominator <- birth[idx] - death[idx] * z
-    p_zero[idx] <- death[idx] * (1 - z) / denominator
-    beta[idx] <- birth[idx] * (1 - z) / denominator
+    r <- difference[idx]
+    rt <- r * t
+    denominator <- r + death[idx] * (-expm1(-rt))
+    log_nonzero[idx] <- pmin(0, log(r) - log(denominator))
+    log_success[idx] <- log_nonzero[idx] - rt
   }
-
   if (any(subcritical)) {
     idx <- which(subcritical)
-    z <- exp(rate_difference[idx] * t)
-    denominator <- death[idx] - birth[idx] * z
-    p_zero[idx] <- death[idx] * (1 - z) / denominator
-    beta[idx] <- birth[idx] * (1 - z) / denominator
+    r <- -difference[idx]
+    rt <- r * t
+    denominator <- r + birth[idx] * (-expm1(-rt))
+    log_success[idx] <- pmin(0, log(r) - log(denominator))
+    log_nonzero[idx] <- log_success[idx] - rt
   }
-
   if (any(critical)) {
     idx <- which(critical)
-    bt <- birth[idx] * t
-    p_zero[idx] <- bt / (1 + bt)
-    beta[idx] <- p_zero[idx]
+    log_nonzero[idx] <- log_success[idx] <-
+      -log_one_plus_product(birth[idx], t)
   }
-
   list(
-    p_zero = pmin(pmax(p_zero, 0), 1),
-    beta = pmin(pmax(beta, 0), 1)
+    p_zero = -expm1(log_nonzero),
+    beta = -expm1(log_success),
+    nonzero = exp(log_nonzero),
+    success = exp(log_success),
+    log_nonzero = log_nonzero,
+    log_success = log_success,
+    log_beta = log_one_minus_exp(log_success)
   )
+}
+
+check_finite_time_count_range <- function(count) {
+  if (any(!is.finite(count) | count < 0 | count > 2^53 - 1 |
+          count != floor(count))) {
+    stop(paste("Finite-time count exceeds the supported exact-integer range",
+               "0 to 2^53-1. Use log-count or arbitrary-precision methods;",
+               "no count was clipped or resampled."))
+  }
+  invisible(TRUE)
 }
 
 sample_linear_birth_death <- function(birth, death, t) {
   pars <- transition_parameters(birth, death, t)
-  success <- pmax(1 - pars$beta, .Machine$double.eps)
-  alive <- runif(length(birth)) >= pars$p_zero
+  alive <- log(runif(length(birth))) < pars$log_nonzero
+  success <- pars$success[alive]
+  if (any(!is.finite(success) | success <= 0)) {
+    stop(paste("Geometric success probability underflows at these parameters.",
+               "Use log-count or arbitrary-precision methods;",
+               "no probability floor was applied."))
+  }
   count <- numeric(length(birth))
-  count[alive] <- 1 + rgeom(sum(alive), prob = success[alive])
+  count[alive] <- 1 + rgeom(sum(alive), prob = success)
+  check_finite_time_count_range(count)
   count
 }
 
 birth_death_variance <- function(birth, death, t) {
-  rate_difference <- birth - death
-  ifelse(
-    abs(rate_difference) <= 1e-10 * pmax(1, birth, death),
-    2 * birth * t,
-    (birth + death) / rate_difference *
-      exp(rate_difference * t) * (exp(rate_difference * t) - 1)
-  )
+  birth <- as.numeric(birth)
+  death <- rep(as.numeric(death), length.out = length(birth))
+  difference <- birth - death
+  critical <- difference == 0
+  result <- numeric(length(difference))
+  result[critical] <- 2 * birth[critical] * t
+  idx <- which(!critical)
+  result[idx] <- (birth[idx] + death[idx]) / difference[idx] *
+    exp(difference[idx] * t) * expm1(difference[idx] * t)
+  result
 }
 
 sample_truncated_exponential <- function(n, rate, upper) {
@@ -171,17 +205,15 @@ analytic_survival <- function(death) {
 }
 
 conditional_survival <- function(rate, death) {
+  if (death == 0) return(rep(1, length(rate)))
   c_threshold <- death / (1 - mu)
   ifelse(rate > c_threshold, 1 - c_threshold / rate, 0)
 }
 
 conditional_count_tail <- function(n, rate, death, t) {
   pars <- transition_parameters((1 - mu) * rate, death, t)
-  result <- numeric(length(rate))
-  positive <- pars$beta > 0 & pars$p_zero < 1
-  result[positive] <- (1 - pars$p_zero[positive]) *
-    exp(n * log(pars$beta[positive]))
-  result
+  if (n == 0) return(pars$nonzero)
+  exp(pars$log_nonzero + n * pars$log_beta)
 }
 
 annealed_count_tail <- function(n, t, death) {
@@ -201,8 +233,6 @@ log_expm1_positive <- function(x) {
   ifelse(x > 50, x + log1p(-exp(-x)), log(expm1(x)))
 }
 
-# Probability that the embedded birth-death random walk hits N before 0.
-# This is the exact quantity estimated by a Gillespie escape-threshold run.
 conditional_escape_probability <- function(rate, death, threshold) {
   birth <- (1 - mu) * rate
   result <- numeric(length(rate))
@@ -215,13 +245,13 @@ conditional_escape_probability <- function(rate, death, threshold) {
   rho <- rep(Inf, length(rate))
   rho[valid] <- death / birth[valid]
   log_rho <- log(rho[valid])
-  near_critical <- abs(log_rho) < 1e-8
-  below_one <- log_rho < -1e-8
-  above_one <- log_rho > 1e-8
+  critical <- log_rho == 0
+  below_one <- log_rho < 0
+  above_one <- log_rho > 0
   valid_idx <- which(valid)
 
-  if (any(near_critical)) {
-    result[valid_idx[near_critical]] <- 1 / threshold
+  if (any(critical)) {
+    result[valid_idx[critical]] <- 1 / threshold
   }
   if (any(below_one)) {
     lr <- log_rho[below_one]
@@ -237,43 +267,91 @@ conditional_escape_probability <- function(rate, death, threshold) {
   result
 }
 
-# Simulate the embedded birth-death walk from one cell until it reaches either
-# extinction or a finite escape threshold. Mutation events that leave the
-# type-1 count unchanged are omitted from the embedded chain.
-simulate_embedded_escape <- function(rate, death, threshold) {
+walk_exit_probability <- function(log_ratio, x, m) {
+  stopifnot(length(log_ratio) == length(x), length(x) == length(m),
+            all(x >= 0), all(m >= x), all(m > 0))
+  result <- numeric(length(x))
+  critical <- log_ratio == 0
+  up_drift <- log_ratio < 0
+  down_drift <- log_ratio > 0
+  result[critical] <- x[critical] / m[critical]
+  result[up_drift] <- expm1(x[up_drift] * log_ratio[up_drift]) /
+    expm1(m[up_drift] * log_ratio[up_drift])
+  result[down_drift] <-
+    exp((x[down_drift] - m[down_drift]) * log_ratio[down_drift]) *
+    (-expm1(-x[down_drift] * log_ratio[down_drift])) /
+    (-expm1(-m[down_drift] * log_ratio[down_drift]))
+  stopifnot(all(is.finite(result)), all(result >= 0), all(result <= 1))
+  result
+}
+
+simulate_embedded_escape <- function(rate, death, threshold, block_start = 64) {
   birth <- (1 - mu) * rate
   n_rep <- length(birth)
-  stopifnot(length(death) == 1L, death >= 0, threshold >= 2L)
-
-  if (death == 0) {
-    return(birth > 0)
-  }
-
+  threshold <- rep(threshold, length.out = n_rep)
+  stopifnot(length(death) == 1L, death >= 0, all(birth >= 0),
+            all(threshold >= 2), all(is.finite(threshold) | birth <= death))
+  if (death == 0) return(list(hit = birth > 0, decisions = rep(0, n_rep)))
+  state <- rep(1, n_rep)
+  state[birth == 0] <- 0
   p_birth <- birth / (birth + death)
-  state <- rep.int(1L, n_rep)
-  active <- seq_len(n_rep)
-
+  log_ratio <- rep(Inf, n_rep)
+  positive <- birth > 0
+  log_ratio[positive] <- log(death / birth[positive])
+  decisions <- rep(0, n_rep)
+  active <- which(state > 0)
   while (length(active) > 0L) {
-    step_up <- runif(length(active)) < p_birth[active]
-    state[active] <- state[active] + ifelse(step_up, 1L, -1L)
-    active <- active[state[active] > 0L & state[active] < threshold]
+    small <- active[state[active] < block_start]
+    large <- active[state[active] >= block_start]
+    if (length(small)) {
+      up <- runif(length(small)) < p_birth[small]
+      state[small] <- state[small] + ifelse(up, 1, -1)
+    }
+    if (length(large)) {
+      lower <- floor(state[large] / 2)
+      upper <- pmin(2 * state[large], threshold[large])
+      probability <- walk_exit_probability(
+        log_ratio[large], state[large] - lower, upper - lower
+      )
+      up <- runif(length(large)) < probability
+      state[large] <- ifelse(up, upper, lower)
+    }
+    decisions[active] <- decisions[active] + 1
+    active <- active[state[active] > 0 & state[active] < threshold[active]]
   }
+  stopifnot(all(state == 0 | state == threshold))
+  list(hit = state > 0, decisions = decisions)
+}
 
-  state == threshold
+adaptive_survival <- function(rate, death, n_rep) {
+  birth <- (1 - mu) * rate
+  epsilon <- 1 / (10 * n_rep)
+  threshold <- rep(Inf, length(rate))
+  residual_extinction <- numeric(length(rate))
+  if (death == 0) {
+    return(list(survived = rep(TRUE, length(rate)), threshold = threshold,
+                residual_extinction = residual_extinction,
+                decisions = rep(0, length(rate)), epsilon = epsilon))
+  }
+  supercritical <- birth > death
+  log_q <- log1p((death - birth[supercritical]) / birth[supercritical])
+  threshold[supercritical] <- pmax(2, ceiling(log(epsilon) / log_q))
+  stopifnot(all(threshold[supercritical] < 2^52))
+  too_small <- threshold[supercritical] * log_q > log(epsilon)
+  threshold[which(supercritical)[too_small]] <-
+    threshold[which(supercritical)[too_small]] + 1
+  residual_extinction[supercritical] <-
+    exp(threshold[supercritical] * log_q)
+  stopifnot(all(residual_extinction <= epsilon * (1 + 1e-12)))
+  path <- simulate_embedded_escape(rate, death, threshold)
+  list(survived = path$hit, threshold = threshold,
+       residual_extinction = residual_extinction,
+       decisions = path$decisions, epsilon = epsilon)
 }
 
 analytic_random_death_mean <- function(t, delta) {
   analytic_exponential_mean(t, 0) * delta / (delta + t)
 }
-
-small_d_approximation <- function(death) {
-  x <- lambda * death / (1 - mu)
-  1 - x * (1 - 0.5772156649015329 - log(x))
-}
-
-# ---------------------------------------------------------------------------
-# Deterministic mathematical and sampler checks
-# ---------------------------------------------------------------------------
 
 check_grid <- expand.grid(
   birth = c(0, 0.2, 0.8, 2),
@@ -284,10 +362,10 @@ check_grid <- expand.grid(
 transition_check <- do.call(rbind, lapply(seq_len(nrow(check_grid)), function(i) {
   row <- check_grid[i, ]
   pars <- transition_parameters(row$birth, row$death, row$time)
-  implied_mean <- (1 - pars$p_zero) / (1 - pars$beta)
-  geometric_mean <- 1 / (1 - pars$beta)
-  geometric_variance <- pars$beta / (1 - pars$beta)^2
-  implied_second_moment <- (1 - pars$p_zero) *
+  implied_mean <- pars$nonzero / pars$success
+  geometric_mean <- 1 / pars$success
+  geometric_variance <- pars$beta / pars$success^2
+  implied_second_moment <- pars$nonzero *
     (geometric_variance + geometric_mean^2)
   implied_variance <- implied_second_moment - implied_mean^2
   exact_mean <- exp((row$birth - row$death) * row$time)
@@ -424,10 +502,6 @@ tail_asymptotic_check <- do.call(rbind, lapply(
   }
 ))
 
-small_d_half_relative_error <- abs(
-  small_d_approximation(0.5) - analytic_survival(0.5)
-) / analytic_survival(0.5)
-
 stopifnot(
   max(transition_check$mean_relative_error) < 1e-10,
   max(transition_check$variance_relative_error) < 1e-9,
@@ -435,9 +509,7 @@ stopifnot(
   max(survival_integral_check$absolute_error) < 1e-9,
   max(bounded_integral_check$relative_error) < 1e-9,
   max(random_integral_check$relative_error) < 1e-8,
-  max(tail_asymptotic_check$relative_discrepancy) < 0.08,
-  small_d_half_relative_error > 0.992,
-  small_d_half_relative_error < 0.994
+  max(tail_asymptotic_check$relative_discrepancy) < 0.08
 )
 
 write.csv(transition_check,
@@ -459,10 +531,6 @@ write.csv(tail_asymptotic_check,
           file.path(audit_dir, "tail_asymptotic_checks.csv"),
           row.names = FALSE)
 
-# ---------------------------------------------------------------------------
-# Figure 1 and Table 1: annealed mean with fixed death
-# ---------------------------------------------------------------------------
-
 death_rates <- c(0, 0.5, 1, 2)
 n_annealed <- 20000L
 time_fractions <- c(0.035, 0.175, 0.35, 0.50, 0.525, 0.70, 0.82,
@@ -477,7 +545,7 @@ annealed_results <- do.call(rbind, lapply(seq_along(death_rates), function(di) {
     set.seed(master_seed + 1000L * di + ti)
     rate <- rexp(n_annealed, rate = lambda)
     count <- sample_linear_birth_death((1 - mu) * rate, death, t)
-    empirical <- mean(count)
+    empirical <- sum(count) / length(count)
     analytic <- analytic_exponential_mean(t, death)
     data.frame(
       death = death,
@@ -542,91 +610,50 @@ legend("topleft", legend = paste0("d = ", death_rates),
        bty = "n", cex = 0.90, seg.len = 2.5)
 dev.off()
 
-# ---------------------------------------------------------------------------
-# Figure 2 and Table 2: exact eventual-survival simulation
-# ---------------------------------------------------------------------------
-
 survival_death_rates <- seq(0, 2, by = 0.25)
 n_survival <- 20000L
-escape_threshold <- 200L
-
 survival_results <- do.call(rbind, lapply(
-  seq_along(survival_death_rates),
-  function(i) {
+  seq_along(survival_death_rates), function(i) {
     death <- survival_death_rates[i]
     set.seed(master_seed + 100000L + i)
     rate <- rexp(n_survival, rate = lambda)
-    p_conditional <- conditional_survival(rate, death)
-    survived <- runif(n_survival) < p_conditional
-    empirical <- mean(survived)
+    set.seed(master_seed + 110000L + i)
+    path <- adaptive_survival(rate, death, n_survival)
+    empirical <- sum(path$survived) / length(path$survived)
     analytic <- analytic_survival(death)
     standard_error <- sqrt(empirical * (1 - empirical) / n_survival)
-
-    p_escape_conditional <- conditional_escape_probability(
-      rate, death, escape_threshold
-    )
-    escape_mixture_numeric <- mean(p_escape_conditional)
-    escape_mixture_integral <- if (death == 0) {
-      1
-    } else {
-      integrate(
-        function(a) conditional_escape_probability(
-          a, death, escape_threshold
-        ) * lambda * exp(-lambda * a),
-        lower = 0, upper = Inf, rel.tol = 1e-9,
-        subdivisions = 2000L
-      )$value
-    }
-
-    set.seed(master_seed + 110000L + i)
-    escape_indicator <- simulate_embedded_escape(
-      rate, death, escape_threshold
-    )
-    escape_empirical <- mean(escape_indicator)
-    escape_standard_error <- sqrt(
-      escape_empirical * (1 - escape_empirical) / n_survival
-    )
-
+    finite_threshold <- path$threshold[is.finite(path$threshold)]
     data.frame(
-      death = death,
-      n_rep = n_survival,
-      empirical = empirical,
-      analytic = analytic,
-      naive = exp(-lambda * death / (1 - mu)),
-      standard_error = standard_error,
-      margin_95 = 1.96 * standard_error,
+      death = death, n_rep = n_survival, empirical = empirical,
+      analytic = analytic, naive = exp(-lambda * death / (1 - mu)),
+      standard_error = standard_error, margin_95 = 1.96 * standard_error,
       z_survival = if (standard_error > 0) {
         (empirical - analytic) / standard_error
-      } else {
-        NA_real_
+      } else NA_real_,
+      epsilon = path$epsilon,
+      survival_bias_upper_bound = if (death == 0) 0 else path$epsilon,
+      batch_expected_false_survival_bound = if (death == 0) 0 else {
+        n_survival * path$epsilon
       },
-      escape_probability_mc_integral = escape_mixture_numeric,
-      escape_probability_integral = escape_mixture_integral,
-      escape_probability_simulated = escape_empirical,
-      escape_standard_error = escape_standard_error,
-      z_escape_vs_exact = if (escape_standard_error > 0) {
-        (escape_empirical - escape_mixture_integral) /
-          escape_standard_error
-      } else {
-        NA_real_
-      },
-      escape_bias = escape_mixture_integral - analytic
+      max_residual_extinction = max(path$residual_extinction),
+      n_supercritical = sum((1 - mu) * rate > death),
+      n_classified_surviving = sum(path$survived),
+      n_extinct = sum(!path$survived),
+      threshold_min = if (length(finite_threshold)) min(finite_threshold) else NA,
+      threshold_median = if (length(finite_threshold)) median(finite_threshold) else NA,
+      threshold_max = if (length(finite_threshold)) max(finite_threshold) else NA,
+      max_sampled_walk_decisions = max(path$decisions)
     )
   }
 ))
-
 stopifnot(
   sum(is.finite(survival_results$z_survival)) == 8L,
-  sum(is.finite(survival_results$z_escape_vs_exact)) == 8L,
   all(is.na(survival_results$z_survival[survival_results$death == 0])),
-  all(is.na(survival_results$z_escape_vs_exact[survival_results$death == 0])),
   all(survival_results$empirical[survival_results$death == 0] == 1),
-  all(survival_results$analytic[survival_results$death == 0] == 1)
+  all(survival_results$max_residual_extinction <= 1 / (10 * n_survival)),
+  all(survival_results$n_extinct + survival_results$n_classified_surviving == n_survival)
 )
-
-write.csv(survival_results,
-          file.path(audit_dir, "table2_survival.csv"),
-          row.names = FALSE)
+write.csv(survival_results, file.path(audit_dir, "table2_survival.csv"), row.names = FALSE)
 
 dense_death <- seq(0, 2, length.out = 201)
 dense_survival <- analytic_survival(dense_death)
@@ -641,6 +668,8 @@ plot(dense_death, dense_survival, type = "l", lwd = 2.4,
      ylab = "Eventual survival probability")
 lines(dense_death, dense_naive, lwd = 2.1,
       col = palette[2], lty = 5)
+points(survival_results$death, survival_results$empirical,
+       pch = 21, bg = "white", col = nature_ink, lwd = 1.25, cex = 1.05)
 nonzero_margin <- survival_results$margin_95 > 0
 arrows(
   survival_results$death[nonzero_margin],
@@ -652,21 +681,15 @@ arrows(
   angle = 90, code = 3, length = 0.028,
   col = nature_midgray, lwd = 1.2
 )
-points(survival_results$death, survival_results$empirical,
-       pch = 21, bg = "white", col = nature_ink, lwd = 1.25, cex = 1.05)
 legend("topright",
-       legend = c("analytic survival", "naive supercritical bound",
-                  "exact Monte Carlo"),
+       legend = c("analytic survival", "supercritical rate probability",
+                  "adaptive trajectory simulation"),
        col = c(palette[1], palette[2], nature_ink),
        lty = c(1, 5, NA), pch = c(NA, NA, 21),
        pt.bg = c(NA, NA, "white"), lwd = c(2.4, 2.1, NA),
        pt.cex = c(NA, NA, 1.05), bty = "n", cex = 0.90,
        seg.len = 2.5)
 dev.off()
-
-# ---------------------------------------------------------------------------
-# Figure 3 and Table 3: bounded birth-rate support
-# ---------------------------------------------------------------------------
 
 bounded_upper <- 2
 bounded_death_rates <- c(0.5, 1.4, 2)
@@ -685,7 +708,7 @@ bounded_results <- do.call(rbind, lapply(
         n_bounded, lambda, bounded_upper
       )
       count <- sample_linear_birth_death((1 - mu) * rate, death, t)
-      empirical <- mean(count)
+      empirical <- sum(count) / length(count)
       analytic <- analytic_truncated_mean(t, death, bounded_upper)
       standard_error <- sd(count) / sqrt(n_bounded)
       data.frame(
@@ -763,10 +786,6 @@ for (i in seq_along(bounded_death_rates)) {
 }
 dev.off()
 
-# ---------------------------------------------------------------------------
-# Manuscript Figure 5: random independent death rates
-# ---------------------------------------------------------------------------
-
 random_deltas <- c(0.5, 1, 2)
 random_times <- seq(0.05, 0.95 * t_star, length.out = 14)
 n_random <- 4000L
@@ -781,7 +800,7 @@ random_results <- do.call(rbind, lapply(
       rate <- rexp(n_random, rate = lambda)
       death <- rexp(n_random, rate = delta)
       count <- sample_linear_birth_death((1 - mu) * rate, death, t)
-      empirical <- mean(count)
+      empirical <- sum(count) / length(count)
       analytic <- analytic_random_death_mean(t, delta)
       data.frame(
         delta = delta,
@@ -836,10 +855,6 @@ legend("topleft", legend = random_delta_labels,
        bty = "n", cex = 0.90, seg.len = 2.5)
 dev.off()
 
-# ---------------------------------------------------------------------------
-# Manuscript Figure 4: finite-sample instability near the heavy-tail boundary
-# ---------------------------------------------------------------------------
-
 bias_time <- 0.9 * t_star
 bias_index <- lambda / ((1 - mu) * bias_time)
 bias_sample_sizes <- c(200L, 500L, 1000L, 2000L, 5000L, 10000L,
@@ -857,7 +872,7 @@ bias_results <- do.call(rbind, lapply(
       count <- sample_linear_birth_death(
         (1 - mu) * rate, 0, bias_time
       )
-      empirical <- mean(count)
+      empirical <- sum(count) / length(count)
       data.frame(
         n_rep = n,
         trial = trial,
@@ -926,45 +941,8 @@ legend("topright",
        pt.cex = 1.05, bty = "n", cex = 0.90, seg.len = 2.5)
 dev.off()
 
-# ---------------------------------------------------------------------------
-# Figure 6 and Table 4: small-d approximation
-# ---------------------------------------------------------------------------
-
-small_d_grid <- 10^seq(-4, 0, length.out = 300)
-small_d_table <- 10^seq(-4, 0, by = 0.5)
-small_d_exact <- analytic_survival(small_d_grid)
-small_d_approx <- small_d_approximation(small_d_grid)
-
-small_d_results <- data.frame(
-  death = small_d_table,
-  exact = analytic_survival(small_d_table),
-  approximation = small_d_approximation(small_d_table)
-)
-small_d_results$relative_error <-
-  abs(small_d_results$approximation - small_d_results$exact) /
-  small_d_results$exact
-write.csv(small_d_results,
-          file.path(audit_dir, "table4_smalld.csv"),
-          row.names = FALSE)
-
-nature_pdf(file.path(audit_dir, "fig6_smalld.pdf"),
-           width = 5.2, height = 4.0)
-nature_par()
-plot(small_d_grid, small_d_exact, type = "l", log = "x",
-     ylim = range(c(0, 1, small_d_approx)),
-     xlab = expression("Death rate, " * italic(d)),
-     ylab = "Eventual survival probability",
-     col = palette[1], lwd = 2.4)
-lines(small_d_grid, small_d_approx,
-      col = palette[2], lwd = 2.2, lty = 5)
-legend("bottomleft", legend = c("exact", "small-d expansion"),
-       col = c(palette[1], palette[2]), lwd = c(2.4, 2.2),
-       lty = c(1, 5), bty = "n", cex = 0.90, seg.len = 2.5)
-dev.off()
-
-# ---------------------------------------------------------------------------
-# Reproducible LaTeX tables
-# ---------------------------------------------------------------------------
+figure_files <- list.files(audit_dir, pattern = "^fig.*[.]pdf$", full.names = TRUE)
+stopifnot(length(figure_files) == 5L)
 
 write_table_variants <- function(lines, filename) {
   clean_path <- file.path(audit_dir, filename)
@@ -988,20 +966,18 @@ survival_table_lines <- c(
   "\\begin{table}[ht]",
   "\\centering",
   paste0(
-    "\\caption{Exact Monte Carlo estimates of the eventual survival ",
-    "probability of the type-1 clone lineage as a function of $d$ ",
+    "\\caption{Population-trajectory estimates of type-1 survival ",
     "($\\lambda=1$, $\\mu=0.3$, $n_{\\mathrm{rep}}=20{,}000$). ",
-    "Parentheses give $\\pm1.96\\,\\mathrm{s.e.}$, where ",
+    "Parentheses give $\\pm1.96\\,\\mathrm{s.e.}$, with ",
     "$\\mathrm{s.e.}=\\{\\widehat p(1-\\widehat p)/n_{\\mathrm{rep}}\\}^{1/2}$. ",
-    "Here $z=(\\widehat p-p_{\\mathrm{analytic}})/\\mathrm{s.e.}$. ",
-    "The eight non-degenerate comparisons have $|z|<3$. ",
-    "NA denotes an undefined $z$ at $d=0$, when survival is certain ",
-    "and $\\mathrm{s.e.}=0$.}"
+    "The additional upward cutoff bias is at most $5\\times10^{-6}$. ",
+    "Here $z=(\\widehat p-p_{\\mathrm{analytic}})/\\mathrm{s.e.}$; ",
+    "NA denotes an undefined $z$ at $d=0$, where survival is certain.}"
   ),
   "\\label{tab:survival}",
   "\\begin{tabular}{rcccc}",
   "\\toprule",
-  "$d$ & Empirical & Analytic & Naive & $z$ \\\\",
+  "$d$ & Empirical & Analytic & $\\Pr(A>c)$ & $z$ \\\\",
   "\\midrule"
 )
 for (i in seq_len(nrow(survival_results))) {
@@ -1034,13 +1010,13 @@ annealed_table_lines <- c(
     "\\caption{Annealed mean $\\mathbb{E}[X_1(t)]$ at times concentrated ",
     "near $t_*$ for four fixed death rates $d$ ($\\lambda=1$, $\\mu=0.3$, ",
     "$n_{\\mathrm{rep}}=20{,}000$). The column $t/t_*$ shows proximity ",
-    "to the common moment boundary. A typical finite sample can ",
-    "severely underestimate the analytic mean as $t\\uparrow t_*$.}"
+    "to the common moment boundary. Ratio is the empirical mean ",
+    "divided by the analytic mean.}"
   ),
   "\\label{tab:annealed}",
-  "\\begin{tabular}{rrrrrr}",
+  "\\begin{tabular}{S[table-format=1.2] S[table-format=1.3] S[table-format=1.3] S[table-format=2.3] S[table-format=3.3] S[table-format=1.3]}",
   "\\toprule",
-  "$d$ & $t/t_*$ & $t$ & Empirical & Analytic & Ratio \\\\",
+  "{$d$} & {$t/t_*$} & {$t$} & {Empirical} & {Analytic} & {Ratio} \\\\",
   "\\midrule"
 )
 for (i in seq_len(nrow(annealed_table_data))) {
@@ -1076,9 +1052,9 @@ table3_lines <- c(
     "$d^*=(1-\\mu)a_*=1.40$.}"
   ),
   "\\label{tab:bounded}",
-  "\\begin{tabular}{rrlrr}",
+  "\\begin{tabular}{S[table-format=1.3] S[table-format=1.2] l S[table-format=1.3] S[table-format=1.3]}",
   "\\toprule",
-  "$t$ & $d$ & Regime & Empirical & Analytic \\\\",
+  "{$t$} & {$d$} & Regime & {Empirical} & {Analytic} \\\\",
   "\\midrule"
 )
 for (i in seq_len(nrow(table3_data))) {
@@ -1106,50 +1082,6 @@ table3_lines <- c(
 )
 write_table_variants(table3_lines, "table3_bounded.tex")
 
-table4_lines <- c(
-  "% Generated by simulation_audit.R",
-  "\\begin{table}[ht]",
-  "\\centering",
-  paste0(
-    "\\caption{Validation of the small-$d$ asymptotic expansion in ",
-    "Remark~\\ref{rem:small-d}. The leading-order approximation ",
-    "$1-\\lambda c\\,(1-\\gamma-\\log(\\lambda c))$, with ",
-    "$c=d/(1-\\mu)$, approaches the exact survival probability ",
-    "$e^{-\\lambda c}-\\lambda c\\,E_1(\\lambda c)$ as $d\\to0^+$. ",
-    "Here $\\lambda=1$ and $\\mu=0.3$.}"
-  ),
-  "\\label{tab:smalld}",
-  "\\begin{tabular}{rccc}",
-  "\\toprule",
-  "$d$ & Exact & SmallDApprox & RelErr \\\\",
-  "\\midrule"
-)
-for (i in seq_len(nrow(small_d_results))) {
-  row <- small_d_results[i, ]
-  table4_lines <- c(
-    table4_lines,
-    sprintf(
-      "%.2e & $%.6f$ & $%.6f$ & $%.2e$ \\\\",
-      row$death, row$exact, row$approximation, row$relative_error
-    )
-  )
-}
-table4_lines <- c(
-  table4_lines, "\\bottomrule", "\\end{tabular}", "\\end{table}", ""
-)
-write_table_variants(table4_lines, "table4_smalld.tex")
-
-# ---------------------------------------------------------------------------
-# Audit summary
-# ---------------------------------------------------------------------------
-
-escape_standard_error_scale <- with(
-  survival_results,
-  sqrt(pmax(analytic * (1 - analytic), .Machine$double.eps) / n_rep)
-)
-escape_bias_in_se <- survival_results$escape_bias /
-  escape_standard_error_scale
-
 audit_lines <- c(
   "COMPLETE R SIMULATION AUDIT",
   sprintf("Timestamp: %s", format(Sys.time(), tz = "America/Chicago")),
@@ -1171,23 +1103,20 @@ audit_lines <- c(
           max(random_integral_check$relative_error)),
   sprintf("Tail asymptotic max relative discrepancy at n=10000: %.3e",
           max(tail_asymptotic_check$relative_discrepancy)),
-  sprintf("Small-d approximation relative error at d=0.5: %.4f",
-          small_d_half_relative_error),
   "",
   "STOCHASTIC CHECKS",
   "Zero-standard-error cases have undefined z and are recorded as NA.",
   sprintf("Non-degenerate survival comparisons: %d",
           sum(is.finite(survival_results$z_survival))),
-  sprintf("Exact-survival simulation max |z|: %.3f",
+  sprintf("Adaptive population-trajectory survival max |z|: %.3f",
           max(abs(survival_results$z_survival), na.rm = TRUE)),
-  sprintf(paste0(
-    "Embedded-walk threshold simulation max |z| versus exact ",
-    "hitting probability: %.3f"
-  ), max(abs(survival_results$z_escape_vs_exact), na.rm = TRUE)),
-  sprintf("Escape-threshold N=200 max positive bias: %.3e",
-          max(survival_results$escape_bias)),
-  sprintf("Escape-threshold bias max in survival-MC s.e. units: %.3f",
-          max(escape_bias_in_se)),
+  sprintf("Per-trajectory residual-extinction bound: %.3e", 1 / (10 * n_survival)),
+  sprintf("Observed maximum residual-extinction probability: %.12e",
+          max(survival_results$max_residual_extinction)),
+  sprintf("Expected false-survival labels per death-rate batch: at most %.3f",
+          max(survival_results$batch_expected_false_survival_bound)),
+  sprintf("Maximum sampled adaptive threshold: %.0f",
+          max(survival_results$threshold_max, na.rm = TRUE)),
   sprintf("Bounded-support simulation max |z|: %.3f",
           max(abs(bounded_results$z), na.rm = TRUE)),
   sprintf("Figure 1 median empirical/analytic ratio: %.3f",
@@ -1197,10 +1126,11 @@ audit_lines <- c(
   "",
   "HEAVY-TAIL FINITE-SAMPLE CHECK",
   sprintf("Tail index at t=0.9 t*: %.6f", bias_index),
-  "The sample mean is unbiased because its expectation exists.",
+  "The ideal sample mean is unbiased under the mathematical law.",
+  "Finite-precision simulation is not claimed to preserve the entire unbounded tail.",
   "Its finite-sample distribution is highly right-skewed and has infinite",
   "variance at this time; typical (median) experiments underestimate the",
-  "analytic mean, while rare extreme experiments restore unbiasedness.",
+  "analytic mean; rare extreme outcomes restore unbiasedness in the ideal law.",
   sprintf("Median ratio range over sample sizes: %.3f to %.3f",
           min(bias_summary$median_ratio),
           max(bias_summary$median_ratio)),
@@ -1212,12 +1142,12 @@ audit_lines <- c(
           max(bias_summary$fraction_below_one)),
   "",
   "CONCLUSION",
-  "All analytic formulas, the tail asymptotic, and the exact transition",
-  "sampler passed their deterministic checks.",
-  "The direct embedded-walk simulation agrees with the exact probability",
-  "of hitting the finite escape threshold before extinction.",
-  "The escape-threshold survival method is approximate; the regenerated",
-  "Figure 2 and Table 2 use exact conditional survival simulation.",
+  "Analytic formulas and the stable transition implementation passed their checks.",
+  "The large-count tail comparison is an asymptotic diagnostic.",
+  "Survival is estimated from embedded birth-death population trajectories.",
+  "Supercritical clones use individual extinction-controlled cutoffs;",
+  "critical/subcritical clones run to extinction. No eventual-survival",
+  "Bernoulli indicator is sampled. Large excursions use exact first-exit steps.",
   "The manuscript correctly describes the near-boundary behavior as",
   "'finite-sample instability' and 'typical underestimation'."
 )
@@ -1230,8 +1160,7 @@ if (publish) {
     fig2_survival.pdf = "fig2_survival.pdf",
     fig3_bounded.pdf = "fig3_bounded.pdf",
     fig4_finite_sample_instability.pdf = "fig4_finite_sample_instability.pdf",
-    fig5_random_death.pdf = "fig5_random_death.pdf",
-    fig6_smalld.pdf = "fig6_smalld.pdf"
+    fig5_random_death.pdf = "fig5_random_death.pdf"
   )
   copied_figures <- mapply(
     function(source_name, destination_name) {
@@ -1247,9 +1176,9 @@ if (publish) {
 
   table_names <- c(
     "table1_annealed.tex", "table2_survival.tex",
-    "table3_bounded.tex", "table4_smalld.tex",
+    "table3_bounded.tex",
     "table1_annealed_tracked.tex", "table2_survival_tracked.tex",
-    "table3_bounded_tracked.tex", "table4_smalld_tracked.tex"
+    "table3_bounded_tracked.tex"
   )
   copied_tables <- file.copy(
     file.path(audit_dir, table_names),
