@@ -1,7 +1,3 @@
-# Validation for the second revision
-
-The reference run used R 4.4.1 on macOS with master seed `20260902` and the Mersenne-Twister, Inversion, and Rejection generators. A fresh run reproduced 22 CSV and LaTeX outputs byte for byte. The drawing streams of all five plots matched. All 44 manuscript table rows and eight supplementary cutoff rows agreed with the reproduced outputs.
-
 ## Survival trajectories
 
 The simulation follows the embedded birth-death chain. Critical and subcritical paths run to extinction. For positive-death supercritical draws, it stops at zero or an individual cutoff whose residual extinction probability is at most `5e-6` with 20,000 replicates. Exact finite-interval exits accelerate large excursions. The validation script checks the exit kernel against an independent linear system and compares individual-event and accelerated simulations.
